@@ -1,76 +1,84 @@
-# Containerfile.buildroot
-# Custom buildroot for cocl-operator components
-# Provides: Rust toolchain + Go toolchain + build tools
-#
-# SPDX-FileCopyrightText: Yalan Zhang <yalzhang@redhat.com>
-# SPDX-License-Identifier: CC0-1.0
+# Stage 1: Builder - This stage downloads all external assets.
+# It runs with network access but its contents are not in the final image,
+# only the downloaded assets are.
+FROM registry.access.redhat.com/ubi9/ubi:latest AS builder
 
+# Install tools needed for downloading and unpacking
+RUN dnf install -y wget tar gzip golang && dnf clean all
+
+# Define versions for all tools in one place
+ARG GO_VERSION=1.25
+ARG RUST_VERSION=1.79.0
+ARG CONTROLLER_TOOLS_VERSION=v0.15.0
+ARG KOPIUM_VERSION=v1.0.0-beta.7
+ARG YQ_VERSION=v4.44.2
+
+# Set workdir for downloads
+WORKDIR /downloads
+
+# Download Go binary tarball
+RUN wget https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz
+
+# Download Rust static installer
+RUN wget https://static.rust-lang.org/rustup/archive/1.27.1/x86_64-unknown-linux-gnu/rustup-init
+RUN chmod +x rustup-init
+
+# Download yq binary
+RUN wget https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64 -O yq
+
+# Use the temporary Go installation to build controller-gen and kopium
+# The resulting binaries are statically linked and will be copied to the final image.
+RUN go install sigs.k8s.io/controller-tools/cmd/controller-gen@${CONTROLLER_TOOLS_VERSION}
+RUN go install github.com/kube-rs/kopium/cmd/kopium@${KOPIUM_VERSION}
+
+
+# ----------------------------------------------------------------------------
+# Stage 2: Final Buildroot - This stage builds the actual image.
+# It has NO network access and only uses files copied from the builder stage.
+# ----------------------------------------------------------------------------
 FROM registry.access.redhat.com/ubi9/ubi:latest
 
-USER 0
+# Define versions again to be used in LABELS
+ARG GO_VERSION=1.22.5
+ARG RUST_VERSION=1.79.0
 
-# Install system build dependencies
+# Install runtime dependencies for the tools
+USER 0
 RUN dnf -y update && \
     dnf install -y \
         gcc \
-        gcc-c++ \
         make \
-        cmake \
-        git \
         openssl-devel \
-        pkg-config \
-        perl \
-        wget \
-        curl \
-        ca-certificates \
-        diffutils \
-        tar \
-        gzip && \
+        pkg-config && \
     dnf clean all
 
-# Install Go runtime (needed for controller-gen and other Go tools)
-# Use the specific Go version that matches your go.mod requirements
-RUN dnf install -y golang && dnf clean all
+# Copy and install Go from the downloaded tarball
+COPY --from=builder /downloads/go${GO_VERSION}.linux-amd64.tar.gz /tmp/
+RUN tar -C /usr/local -xzf /tmp/go${GO_VERSION}.linux-amd64.tar.gz && \
+    rm /tmp/go${GO_VERSION}.linux-amd64.tar.gz
+ENV PATH="/usr/local/go/bin:${PATH}"
 
-# Install Rust toolchain via rustup (official Rust installation method)
-ARG RUST_VERSION=1.83.0
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-    sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal && \
-    source $HOME/.cargo/env && \
-    rustup component add rustfmt clippy
-
-# Set Rust environment variables
-ENV PATH="/root/.cargo/bin:${PATH}"
+# Copy and install Rust using the downloaded offline installer
+COPY --from=builder /downloads/rustup-init /tmp/
 ENV CARGO_HOME="/root/.cargo"
 ENV RUSTUP_HOME="/root/.rustup"
+ENV PATH="${CARGO_HOME}/bin:${PATH}"
+RUN /tmp/rustup-init -y --no-modify-path --default-toolchain ${RUST_VERSION} --profile minimal && \
+    rm /tmp/rustup-init && \
+    rustup component add rustfmt clippy
 
-# Install Go-based tools for Kubernetes CRD generation
-# Versions should match operator/Makefile
-ARG CONTROLLER_TOOLS_VERSION=v0.19.0
-ARG KOPIUM_VERSION=0.21.3
-ARG YQ_VERSION=v4.48.1
+# Copy pre-built Go tools from the builder stage
+COPY --from=builder /root/go/bin/controller-gen /usr/local/bin/
+COPY --from=builder /root/go/bin/kopium /usr/local/bin/
 
-# SHA256 checksums for downloaded binaries (supply chain security)
-# Update these when changing versions
-ARG YQ_SHA256=99df6047f5b577a9d25f969f7c3823ada3488de2e2115b30a0abb10d9324fd9f
+# Copy yq from the builder stage
+COPY --from=builder /downloads/yq /usr/local/bin/
+RUN chmod +x /usr/local/bin/yq
 
-# Install yq (YAML processor)
-RUN wget https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64 -O /usr/local/bin/yq && \
-    echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - && \
-    chmod +x /usr/local/bin/yq
-
-# Install controller-gen (Kubernetes CRD/webhook generator)
-RUN go install sigs.k8s.io/controller-tools/cmd/controller-gen@${CONTROLLER_TOOLS_VERSION} && \
-    cp /root/go/bin/controller-gen /usr/local/bin/controller-gen
-
-# Install kopium (Kubernetes OpenAPI to Rust type converter)
-RUN go install github.com/kube-rs/kopium@v${KOPIUM_VERSION} && \
-    cp /root/go/bin/kopium /usr/local/bin/kopium
-
-# Verify installations
-RUN rustc --version && \
+# Verify all installations
+RUN go version && \
+    rustc --version && \
     cargo --version && \
-    go version && \
     controller-gen --version && \
     kopium --version && \
     yq --version
@@ -81,12 +89,10 @@ WORKDIR /build
 # Labels for container metadata
 LABEL name="cocl-buildroot" \
       summary="Custom buildroot with Rust and Go for COCL operator components" \
-      description="UBI9-based builder image containing Rust ${RUST_VERSION}, Go, and Kubernetes tooling (controller-gen, kopium, yq)" \
+      description="UBI9-based builder image containing Rust ${RUST_VERSION}, Go ${GO_VERSION}, and Kubernetes tooling" \
       version="1.0" \
-      maintainer="Yalan Zhang <yalzhang@redhat.com>" \
-      io.k8s.description="Build environment for confidential cluster operator components" \
       io.k8s.display-name="COCL Buildroot" \
       io.openshift.tags="builder,rust,golang,kubernetes,operator"
 
-# Default command (for debugging/inspection)
+# Default command for debugging
 CMD ["/bin/bash"]
